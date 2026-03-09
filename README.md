@@ -1,249 +1,398 @@
-# EventEmitter
+# LightORM
 
-A zero-dependency, production-grade publish-subscribe event system for Node.js.
-
-Supports **wildcards**, **one-time listeners**, **async handlers** (sequential and parallel), and robust **error handling**.
+A lightweight, zero-dependency ORM-like interface for JavaScript. Supports model definition with schema validation, a chainable query builder, full CRUD, lifecycle hooks, type coercion, and relationship loading (hasOne, hasMany, belongsTo, belongsToMany).
 
 ---
 
-## Features
+## Table of Contents
 
-| Feature | Details |
-|---|---|
-| `on` / `once` / `off` | Standard listener management |
-| Wildcard patterns | `user.*` (single segment) and `user.**` (multi-segment) |
-| Async handlers | Awaited sequentially with `emit`, concurrently with `emitParallel` |
-| Error handling | Errors route to the `'error'` event; optionally re-throw |
-| `waitFor` | Promise-based — await the next emission of an event |
-| Max-listener warning | Configurable threshold to catch memory leaks |
-| Fluent / chainable API | `ee.on(...).once(...).off(...)` |
+- [Installation & Setup](#installation--setup)
+- [Model Definition](#model-definition)
+- [Field Types & Options](#field-types--options)
+- [CRUD Operations](#crud-operations)
+- [Query Builder](#query-builder)
+- [Relationships](#relationships)
+- [Lifecycle Hooks](#lifecycle-hooks)
+- [Error Handling](#error-handling)
+- [API Reference](#api-reference)
+- [Architecture](#architecture)
 
 ---
 
-## Installation
-
-Copy `src/EventEmitter.mjs` into your project. No dependencies required.
+## Installation & Setup
 
 ```bash
-cp src/EventEmitter.mjs ./your-project/
+# No external dependencies required
+node blog.js              # run the blog example
+node orm.test.js          # run the test suite
+```
+
+### Configure the adapter
+
+```js
+const orm = require('./index');
+
+orm.configure({ adapter: new orm.MemoryAdapter() });
+```
+
+The `MemoryAdapter` stores all data in-process. It's a drop-in — swap it for a SQL/Mongo adapter later without touching your model code.
+
+---
+
+## Model Definition
+
+```js
+const User = orm.model('User', {
+  id:    { type: 'number', primary: true },
+  name:  { type: 'string', required: true, minLength: 2, maxLength: 100 },
+  email: { type: 'string', unique: true, required: true },
+  role:  { type: 'string', enum: ['admin', 'user', 'guest'], default: 'user' },
+  age:   { type: 'number', min: 0, max: 150 },
+  active:{ type: 'boolean', default: true },
+});
 ```
 
 ---
 
-## Quick start
+## Field Types & Options
+
+### Supported types
+
+| Type      | JS type | Notes |
+|-----------|---------|-------|
+| `string`  | String  | |
+| `number`  | Number  | Coerces from strings |
+| `boolean` | Boolean | Coerces from truthy values |
+| `date`    | Date    | Coerces from strings / timestamps |
+| `json`    | any     | No type validation |
+
+### Field options
+
+| Option      | Type       | Description |
+|-------------|------------|-------------|
+| `primary`   | boolean    | Marks this as the primary key (auto-incremented if omitted on create) |
+| `required`  | boolean    | Value must be present on create |
+| `unique`    | boolean    | Enforces uniqueness across all records |
+| `default`   | any / fn   | Value or factory function used when field is absent |
+| `min`       | number     | Minimum numeric value |
+| `max`       | number     | Maximum numeric value |
+| `minLength` | number     | Minimum string length |
+| `maxLength` | number     | Maximum string length |
+| `enum`      | any[]      | Value must be one of these |
+| `validator` | `(v) => true \| string` | Custom function; return `true` to pass, string to fail with that message |
+
+---
+
+## CRUD Operations
 
 ```js
-import { EventEmitter } from './EventEmitter.mjs';
+// Create
+const user = await User.create({ name: 'Alice', email: 'alice@example.com' });
+// → { id: 1, name: 'Alice', email: 'alice@example.com', role: 'user', active: true }
 
-const ee = new EventEmitter();
+// Bulk create
+const users = await User.createMany([
+  { name: 'Bob',   email: 'bob@example.com' },
+  { name: 'Carol', email: 'carol@example.com' },
+]);
 
-// Register a persistent listener
-ee.on('user.created', (user) => {
-  console.log('New user:', user.name);
+// Read by primary key
+const user = await User.findById(1);            // → record | null
+const user = await User.findByIdOrFail(1);      // → record | throws NotFoundError
+
+// Read with conditions
+const admins = await User.find({ role: 'admin' });  // → array
+const first  = await User.findOne({ role: 'admin' });   // → record | null
+
+// All records
+const all = await User.all();
+
+// Update
+const updated = await User.update(1, { name: 'Alice Smith' });
+await User.updateWhere({ role: 'guest' }, { active: false });
+
+// Delete
+await User.delete(1);                           // throws NotFoundError if not found
+const count = await User.deleteWhere({ active: false });
+
+// Count
+const n = await User.count({ role: 'admin' });
+
+// Find-or-create
+const { record, created } = await User.firstOrCreate(
+  { email: 'dave@example.com' },
+  { name: 'Dave', role: 'author' }
+);
+
+// Upsert (update if exists, create if not)
+const { record, created } = await User.upsert(
+  { email: 'dave@example.com' },
+  { name: 'Dave Updated' }
+);
+
+// Clear all records (testing utility)
+await User.truncate();
+```
+
+---
+
+## Query Builder
+
+All query methods return a `QueryBuilder` which is also a thenable — you can `await` it directly or chain more methods.
+
+### Filtering
+
+```js
+// Object shorthand (all conditions ANDed)
+await User.where({ role: 'admin', active: true });
+
+// With operator
+await User.where('age', 'gte', 18);
+await User.where('name', 'like', 'A%');         // SQL-style: % wildcard, _ single char
+
+// Chained AND
+await User.where('role', 'admin').where('age', 'lt', 30);
+
+// Convenience helpers
+await User.whereIn('role', ['admin', 'author']);
+await User.whereNotIn('role', ['guest']);
+await User.whereNull('deletedAt');
+await User.whereNotNull('verifiedAt');
+await User.whereLike('email', '%@company.com');
+
+// OR groups
+await User.orWhere([
+  { field: 'role', op: 'eq', value: 'admin' },
+  { field: 'role', op: 'eq', value: 'author' },
+]);
+```
+
+#### Available operators
+
+| Operator   | Meaning |
+|------------|---------|
+| `eq`       | `===` (default) |
+| `ne`       | `!==` |
+| `gt`       | `>` |
+| `gte`      | `>=` |
+| `lt`       | `<` |
+| `lte`      | `<=` |
+| `like`     | SQL LIKE pattern (`%` = any, `_` = one char, case-insensitive) |
+| `in`       | Value is in array |
+| `notIn`    | Value is not in array |
+| `isNull`   | Value is null/undefined |
+| `isNotNull`| Value is not null/undefined |
+
+### Sorting
+
+```js
+await User.orderBy('name', 'asc');    // or 'desc'
+await User.orderBy('role').orderBy('name');  // multi-column sort
+```
+
+### Pagination
+
+```js
+// Manual
+await User.orderBy('id').limit(10).offset(20);
+
+// Convenience
+await User.orderBy('id').paginate(page, perPage);   // → records[]
+
+// With metadata
+const result = await User.orderBy('id').paginated(1, 10);
+// → {
+//     data: [...],
+//     pagination: { total, page, perPage, pages, hasNext, hasPrev }
+//   }
+```
+
+### Field selection
+
+```js
+const rows = await User.where({ role: 'admin' }).select('id', 'name', 'email');
+// → [{ id, name, email }, ...]
+```
+
+### Aggregates
+
+```js
+const count  = await User.where({ active: true }).count();
+const exists = await User.where({ role: 'admin' }).exists();  // → boolean
+```
+
+### First / fail
+
+```js
+const user = await User.orderBy('createdAt', 'desc').first();    // → record | null
+const user = await User.where({ email: 'x@y.com' }).firstOrFail();  // throws if not found
+```
+
+---
+
+## Relationships
+
+Define associations on models after creation. All relationship methods are chainable.
+
+```js
+User
+  .hasMany(() => Post, { foreignKey: 'userId', as: 'posts' })
+  .hasOne(() => Profile, { foreignKey: 'userId', as: 'profile' });
+
+Post
+  .belongsTo(() => User, { foreignKey: 'userId', as: 'author' })
+  .hasMany(() => Comment, { foreignKey: 'postId', as: 'comments' })
+  .belongsToMany(() => Tag, {
+    through: PostTag,     // pivot model
+    foreignKey: 'postId',
+    otherKey: 'tagId',
+    as: 'tags',
+  });
+```
+
+### Eager loading
+
+```js
+// Load posts with their author and comments in one call
+const posts = await Post
+  .where({ published: true })
+  .include('author', 'comments', 'tags')
+  .orderBy('id');
+
+posts[0].author;    // → { id, name, email, ... }
+posts[0].comments;  // → [{ id, body, ... }, ...]
+posts[0].tags;      // → [{ id, name }, ...]
+```
+
+### Relationship types
+
+| Type            | Description |
+|-----------------|-------------|
+| `hasMany`       | One-to-many. Parent has many children via a foreign key on the child. |
+| `hasOne`        | One-to-one. Parent has one child via a foreign key on the child. |
+| `belongsTo`     | Inverse of hasMany/hasOne. Child holds the foreign key. |
+| `belongsToMany` | Many-to-many via a pivot/junction model. |
+
+---
+
+## Lifecycle Hooks
+
+Hooks fire before/after each operation. `before*` hooks can transform data by returning a new object.
+
+```js
+// Normalize data before saving
+User.beforeCreate((data) => ({
+  ...data,
+  email: data.email.toLowerCase(),
+  createdAt: new Date(),
+}));
+
+User.afterCreate((record) => {
+  console.log(`New user created: ${record.id}`);
 });
 
-// Register a one-time listener
-ee.once('user.created', (user) => {
-  console.log('First user ever:', user.name);  // fires only once
+User.beforeUpdate((data) => {
+  return { ...data, updatedAt: new Date() };
 });
 
-// Emit — async, all handlers are awaited
-await ee.emit('user.created', { name: 'Hardik', id: 1 });
+User.afterUpdate((record) => { /* audit log */ });
 
-// Remove a specific listener
-const handler = (data) => console.log(data);
-ee.on('ping', handler);
-ee.off('ping', handler);
+User.beforeDelete(({ id }) => {
+  console.log(`Deleting user ${id}`);
+});
+
+User.afterDelete(({ id }) => { /* cleanup */ });
 ```
 
----
-
-## API
-
-### `new EventEmitter(options?)`
-
-| Option | Type | Default | Description |
-|---|---|---|---|
-| `maxListeners` | `number` | `10` | Warn when this many listeners are added to one event. Set `0` to disable. |
-| `throwOnHandlerError` | `boolean` | `false` | Re-throw errors from handlers instead of routing them to `'error'`. |
-
----
-
-### `ee.on(eventName, handler) → this`
-
-Register a persistent listener. `eventName` may be an exact name **or** a wildcard pattern.
-
-```js
-ee.on('order.shipped', (order) => sendEmail(order));
-ee.on('order.*', (order) => logEvent(order));  // wildcard
-```
-
----
-
-### `ee.once(eventName, handler) → this`
-
-Register a listener that fires exactly once, then removes itself.
-
-```js
-ee.once('db.ready', () => runMigrations());
-```
-
----
-
-### `ee.off(eventName, handler?) → this`
-
-Remove a specific listener. Omit `handler` to remove **all** listeners for that event.
-
-```js
-ee.off('ping', myHandler);  // remove one
-ee.off('ping');             // remove all
-```
-
----
-
-### `await ee.emit(eventName, ...args) → Promise<boolean>`
-
-Emit an event. All matching handlers are called **sequentially** (each `await`ed before the next).
-
-- `eventName` may be an exact name **or** a wildcard pattern.
-- Returns `true` if at least one listener was invoked.
-
-```js
-await ee.emit('user.created', { id: 42 });
-await ee.emit('user.*', payload);   // wildcard emit
-```
-
----
-
-### `await ee.emitParallel(eventName, ...args) → Promise<boolean>`
-
-Same as `emit` but all handlers fire **concurrently** (`Promise.all`).
-
-```js
-await ee.emitParallel('log.flush', buffer);
-```
-
----
-
-### `ee.waitFor(eventName) → Promise<args[]>`
-
-Returns a Promise that resolves with the arguments of the **next** emission. Useful for async coordination.
-
-```js
-const [user] = await ee.waitFor('user.created');
-console.log(user.name);
-```
-
----
-
-### `ee.listenerCount(eventName) → number`
-
-```js
-ee.listenerCount('ping'); // 2
-```
-
-### `ee.listeners(eventName) → Function[]`
-
-Returns a copy of all listener functions for an event.
-
-### `ee.eventNames() → string[]`
-
-Returns all event names with registered listeners.
-
-### `ee.removeAllListeners(eventName?) → this`
-
-Remove listeners for one event, or all events if `eventName` is omitted.
-
-### `ee.setMaxListeners(n) → this`
-
-Update the max-listeners warning threshold. Pass `0` to disable.
-
----
-
-## Wildcard Patterns
-
-Wildcards work both when **registering** (`on`/`once`) and when **emitting**.
-
-| Pattern | Matches | Does NOT match |
-|---|---|---|
-| `user.*` | `user.created`, `user.deleted` | `user.role.assigned` |
-| `user.**` | `user.created`, `user.role.assigned` | `order.created` |
-| `**` | Everything | — |
-
-```js
-// Register with wildcard — catches any user event
-ee.on('user.*', (data) => auditLog(data));
-
-// Emit with wildcard — fires all user.* listeners
-await ee.emit('user.*', payload);
-```
+Available hooks: `beforeCreate`, `afterCreate`, `beforeUpdate`, `afterUpdate`, `beforeDelete`, `afterDelete`.
 
 ---
 
 ## Error Handling
 
-By default, errors thrown inside handlers are caught and re-emitted on the special `'error'` event:
-
 ```js
-ee.on('error', (err, sourceEvent) => {
-  console.error(`Error in handler for "${sourceEvent}":`, err.message);
-});
-
-ee.on('boom', () => { throw new Error('oops'); });
-await ee.emit('boom'); // → triggers 'error' handler
-```
-
-To re-throw instead:
-
-```js
-const ee = new EventEmitter({ throwOnHandlerError: true });
+const { ValidationError, NotFoundError, UniqueConstraintError } = require('./index');
 
 try {
-  await ee.emit('boom');
-} catch (err) {
-  console.error(err.message);
+  await User.create({ email: 'missing-name@test.com' });
+} catch (e) {
+  if (e instanceof ValidationError) {
+    console.log(e.errors);    // ['Field "name" is required']
+    console.log(e.modelName); // 'User'
+  }
+}
+
+try {
+  await User.create({ name: 'Dup', email: 'existing@test.com' });
+} catch (e) {
+  if (e instanceof UniqueConstraintError) {
+    console.log(e.field);  // 'email'
+    console.log(e.value);  // 'existing@test.com'
+  }
+}
+
+try {
+  await User.findByIdOrFail(999);
+} catch (e) {
+  if (e instanceof NotFoundError) {
+    console.log(e.id);        // 999
+    console.log(e.modelName); // 'User'
+  }
 }
 ```
 
----
-
-## Running Tests
-
-```bash
-node tests.mjs
-```
-
-Expected output:
-
-```
-── Utility: patternToRegex / isWildcard ──
-  ✓  isWildcard returns false for exact names
-  ...
-
-══════════════════════════════════════════════════
-  Passed: 43   Failed: 0   Total: 43
-══════════════════════════════════════════════════
-
-  All tests passed! 🎉
-```
+All custom errors extend `OrmError` which extends `Error`.
 
 ---
 
-## File Structure
+## API Reference
 
-```
-event-emitter/
-├── src/
-│   └── EventEmitter.mjs   # Core implementation
-├── tests.mjs              # Test suite (43 tests, no external deps)
-└── README.md
-```
+### `orm.configure({ adapter })`
+Set the storage adapter. Must be called before any `model()` calls.
+
+### `orm.model(name, fields, options?)`
+Define and register a model. Returns a class with static methods.
+
+### Model static methods
+
+| Method | Returns |
+|--------|---------|
+| `create(data)` | `Promise<record>` |
+| `createMany(items[])` | `Promise<record[]>` |
+| `findById(id)` | `Promise<record \| null>` |
+| `findByIdOrFail(id)` | `Promise<record>` or throws |
+| `find(conditions)` | `Promise<record[]>` |
+| `findOne(conditions)` | `Promise<record \| null>` |
+| `all()` | `Promise<record[]>` |
+| `update(id, data)` | `Promise<record>` |
+| `updateWhere(conditions, data)` | `Promise<record[]>` |
+| `delete(id)` | `Promise<true>` or throws |
+| `deleteWhere(conditions)` | `Promise<number>` (count) |
+| `count(conditions?)` | `Promise<number>` |
+| `firstOrCreate(conditions, defaults?)` | `Promise<{ record, created }>` |
+| `upsert(conditions, data)` | `Promise<{ record, created }>` |
+| `truncate()` | `Promise<void>` |
+| `inspect()` | `{ name, primaryKey, fields, relationships }` |
+
+### Query builder methods (all chainable, `await`-able)
+
+`where`, `orWhere`, `whereNull`, `whereNotNull`, `whereIn`, `whereNotIn`, `whereLike`, `orderBy`, `limit`, `offset`, `paginate`, `select`, `include`
+
+Terminal methods: `get()`, `first()`, `firstOrFail()`, `count()`, `exists()`, `paginated(page, perPage)`
 
 ---
 
-## Design Notes
+## Architecture
 
-- **Listener storage** uses `Map<eventName, Set<descriptor>>`. Each descriptor is `{ fn, once }`, so the same function can be registered multiple times and be independently removed.
-- **Snapshot-before-iterate**: When emitting, the listener set is snapshotted so that handlers added or removed during emission don't affect the current cycle.
-- **`once` removal** happens *before* invocation to prevent duplicate removal in recursive emit scenarios.
-- **Wildcard matching** is bidirectional: a wildcard **listener** fires on exact emits that match its pattern, and a wildcard **emit** fires on all exact listeners whose names match the pattern.
+```
+index.js                   Public API surface
+model.js                   Model factory + static CRUD methods
+query-builder.js           Chainable query DSL (thenable)
+schema.js                  Field types, validation, coercion, defaults
+relationships.js           hasOne/hasMany/belongsTo/belongsToMany + eager loader
+memory.js                  In-memory adapter (Map-based, full query execution)
+orm.test.js                Test suite
+blog.js                    Full blog system with relationships
+```
+
+The adapter interface is small and intentional — any adapter needs to implement: `insert`, `findById`, `find`, `count`, `update`, `delete`, `clear`, `all`, `findByField`. This makes it straightforward to add a SQLite or PostgreSQL adapter without touching the model or query builder layers.
